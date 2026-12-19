@@ -245,6 +245,38 @@ button.danger:hover {
   border-color: var(--gold-line);
 }
 
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+/* which game update's dungeon is on screen */
+.version-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--dim);
+  font-size: 13px;
+}
+
+.version-picker select {
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color 0.18s ease;
+}
+
+.version-picker select:hover {
+  border-color: var(--gold-line);
+}
+
 .status-pill,
 .tile-count {
   display: inline-flex;
@@ -1295,6 +1327,13 @@ button.depth-cell:hover {
 
   .topbar-link {
     display: none;
+  }
+
+  /* the version menu drops under the title rather than squeeze it */
+  .topbar,
+  .topbar-status {
+    flex-wrap: wrap;
+    row-gap: 12px;
   }
 
   .topbar h1 {

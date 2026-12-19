@@ -13,10 +13,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: depths.json is well formed
+      - name: maps are well formed
         run: node scripts/check-depths.js
+      - name: tests
+        run: node --test
       - name: scripts parse
         run: |
           node --check index.js
           node --check edit.js
           node --check server.js
+          node --check lib/versions.js
+          node --check scripts/check-depths.js
+          node --check scripts/import-csv.js

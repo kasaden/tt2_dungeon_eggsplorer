@@ -2,7 +2,9 @@
 
 const GRID_SIZE = 9;
 const CELL_COUNT = GRID_SIZE * GRID_SIZE;
-const DEPTHS_ENDPOINT = "api/depths";
+const MAPS_DIR = "maps";
+const SAVE_ENDPOINT = "api/maps";
+const VERSION_ID = /^\d+(\.\d+)*$/;
 
 // where you land rather than walk: the arrow up from the depth above, and the start of the run
 const ENTRY_TILES = ["↑", "⇧", "🚩\nStart"];
@@ -68,6 +70,9 @@ const ITEMS = [
 const ERASE_ITEM = ITEMS.find((item) => item.erase);
 
 const state = {
+  // every version of the dungeon, newest first, and the one being painted
+  versions: [],
+  version: null,
   depths: [],
   activeDepthId: null,
   selectedItemId: "fire_stones",
@@ -115,14 +120,14 @@ function normalizeDepth(depth, index) {
   };
 }
 
-async function fetchDepths() {
-  const response = await fetch("depths.json", { cache: "no-store" });
+async function fetchJson(path) {
+  const response = await fetch(path, { cache: "no-store" });
+  if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`);
+  return response.json();
+}
 
-  if (!response.ok) {
-    throw new Error(`depths.json: HTTP ${response.status}`);
-  }
-
-  const data = await response.json();
+async function fetchDepths(version) {
+  const data = await fetchJson(`${MAPS_DIR}/${version}.json`);
 
   if (
     !data ||
@@ -130,19 +135,37 @@ async function fetchDepths() {
     !Array.isArray(data.depths) ||
     data.depths.length === 0
   ) {
-    throw new Error("depths.json is not a valid depths file");
+    throw new Error(`${MAPS_DIR}/${version}.json is not a valid depths file`);
   }
 
   return data.depths.map(normalizeDepth);
 }
 
+function setVersionInUrl(version) {
+  const url = new URL(window.location.href);
+  url.searchParams.set("v", version);
+  window.history.replaceState(null, "", url);
+}
+
 async function loadInitialData() {
   try {
-    state.depths = await fetchDepths();
+    const list = await fetchJson(`${MAPS_DIR}/versions.json`);
+
+    if (!Array.isArray(list?.versions) || list.versions.length === 0) {
+      throw new Error(`${MAPS_DIR}/versions.json lists no version`);
+    }
+
+    state.versions = list.versions;
+
+    const requested = new URLSearchParams(window.location.search).get("v");
+    state.version = state.versions.includes(requested) ? requested : state.versions[0];
+    state.depths = await fetchDepths(state.version);
     state.activeDepthId = state.depths[0].id;
     setSaveState("Loaded");
   } catch (error) {
     console.error(error);
+    // no version: nothing can be saved, the server refuses a save without one
+    state.version = null;
     state.depths = [
       {
         id: uid(),
@@ -152,12 +175,15 @@ async function loadInitialData() {
     ];
     state.activeDepthId = state.depths[0].id;
     setSaveState("Load failed", true);
-    toast("Can't read depths.json. Is server.js running?");
+    toast("Can't read the maps. Is server.js running?");
   }
 }
 
 let saveTimer = null;
 let saveChain = Promise.resolve();
+// the version and the depths a scheduled save will write, taken when the change was made:
+// switching version before the timer fires must not send one version's depths to another
+let pendingSave = null;
 
 function setSaveState(text, failed) {
   els.saveState.textContent = text;
@@ -167,35 +193,56 @@ function setSaveState(text, failed) {
 function scheduleSave() {
   setSaveState("Saving");
   clearTimeout(saveTimer);
-
-  // chained so two writes can never land out of order
-  saveTimer = setTimeout(() => {
-    saveChain = saveChain.then(sendDepths);
-  }, 350);
+  pendingSave = { version: state.version, depths: state.depths };
+  saveTimer = setTimeout(flushSave, 350);
 }
 
-async function sendDepths() {
+// sends the save that is waiting, if any, and resolves once every save so far has landed
+function flushSave() {
+  clearTimeout(saveTimer);
+
+  if (pendingSave) {
+    const { version, depths } = pendingSave;
+    pendingSave = null;
+    // chained so two writes can never land out of order
+    saveChain = saveChain.then(() => sendDepths(version, depths));
+  }
+
+  return saveChain;
+}
+
+async function sendDepths(version, depths) {
   try {
-    const response = await fetch(DEPTHS_ENDPOINT, {
+    if (!version) throw new Error("no version loaded");
+
+    const response = await fetch(`${SAVE_ENDPOINT}/${version}`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         version: 1,
         gridSize: GRID_SIZE,
-        depths: state.depths
+        depths
       })
     });
 
+    const payload = await response.json().catch(() => ({}));
+
     if (!response.ok) {
-      const payload = await response.json().catch(() => ({}));
       throw new Error(payload.error || `HTTP ${response.status}`);
     }
 
+    if (Array.isArray(payload.versions)) {
+      state.versions = payload.versions;
+      renderVersionSelect();
+    }
+
     setSaveState("Saved");
+    return true;
   } catch (error) {
     console.error(error);
     setSaveState("Not saved", true);
     toast(`Save failed: ${error.message}. Is server.js running?`);
+    return false;
   }
 }
 
@@ -600,6 +647,100 @@ function clearDepth() {
   renderGrid();
 }
 
+function renderVersionSelect() {
+  els.versionSelect.innerHTML = "";
+
+  state.versions.forEach((version, index) => {
+    const option = document.createElement("option");
+    option.value = version;
+    option.textContent = index === 0 ? `${version} (latest)` : version;
+    els.versionSelect.appendChild(option);
+  });
+
+  els.versionSelect.value = state.version || "";
+  els.versionSelect.disabled = state.versions.length === 0;
+  els.newVersionBtn.disabled = !state.version;
+}
+
+async function switchVersion(version) {
+  if (version === state.version) return;
+
+  const current = activeDepth();
+
+  // whatever was painted on the version being left goes to that version first,
+  // and a version whose last save failed is not left: its changes live only on this page
+  if ((await flushSave()) === false) {
+    els.versionSelect.value = state.version;
+    toast(`Version ${state.version} is not saved yet. Start server.js, paint once more, then switch.`);
+    return;
+  }
+
+  let depths;
+
+  try {
+    depths = await fetchDepths(version);
+  } catch (error) {
+    console.error(error);
+    els.versionSelect.value = state.version;
+    toast(`Can't read version ${version}. Still on ${state.version}.`);
+    return;
+  }
+
+  state.version = version;
+  state.depths = depths;
+  const same = current ? depths.find((depth) => depth.name === current.name) : null;
+  state.activeDepthId = (same || depths[0]).id;
+  setVersionInUrl(version);
+  setSaveState("Loaded");
+  renderAll();
+}
+
+// a new game update usually moves only part of the dungeon, so it starts as a copy
+async function createVersion() {
+  const answer = prompt(
+    `New version number, for example 8.5.1. It starts as a copy of ${state.version}.`
+  );
+  if (answer === null) return;
+
+  const version = answer.trim();
+
+  if (!VERSION_ID.test(version)) {
+    alert("A version is numbers separated by dots, like 8.5.1.");
+    return;
+  }
+
+  if (state.versions.includes(version)) {
+    alert(`Version ${version} already exists. Pick it in the Version menu.`);
+    return;
+  }
+
+  // same rule as switching: unsaved changes stay with the version they were painted on
+  if ((await flushSave()) === false) {
+    toast(`Version ${state.version} is not saved yet. Start server.js, paint once more, then add the version.`);
+    return;
+  }
+
+  const currentName = activeDepth()?.name;
+  const source = state.version;
+
+  state.version = version;
+  // new ids: an old link to a depth must keep opening the version it was shared from
+  state.depths = state.depths.map((depth) => ({
+    id: uid(),
+    name: depth.name,
+    cells: depth.cells.map((cell) => ({ ...cell }))
+  }));
+  state.activeDepthId = (state.depths.find((depth) => depth.name === currentName) || state.depths[0]).id;
+  // the server sends back the sorted list once the file is written
+  state.versions = [version, ...state.versions];
+
+  setVersionInUrl(version);
+  renderAll();
+  // written at once: the version only exists for the viewer once its file is on disk
+  scheduleSave();
+  if (await flushSave()) toast(`Version ${version} created as a copy of ${source}.`);
+}
+
 function toast(message) {
   els.toast.textContent = message;
   els.toast.hidden = false;
@@ -611,6 +752,7 @@ function toast(message) {
 }
 
 function renderAll() {
+  renderVersionSelect();
   renderDepthList();
   renderDepthTitle();
   renderGrid();
@@ -630,7 +772,9 @@ function cache() {
     "clearDepthBtn",
     "grid",
     "itemTable",
-    "toast"
+    "toast",
+    "versionSelect",
+    "newVersionBtn"
   ].forEach((id) => {
     els[id] = document.getElementById(id);
   });
@@ -642,6 +786,8 @@ function bind() {
   els.renameDepthBtn.addEventListener("click", renameDepth);
   els.deleteDepthBtn.addEventListener("click", deleteDepth);
   els.clearDepthBtn.addEventListener("click", clearDepth);
+  els.versionSelect.addEventListener("change", () => switchVersion(els.versionSelect.value));
+  els.newVersionBtn.addEventListener("click", createVersion);
 }
 
 async function init() {
