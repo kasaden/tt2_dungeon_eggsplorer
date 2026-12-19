@@ -46,7 +46,12 @@ const EMPTY_CELL = {
 // only a hand-set colour in depths.json still wins
 const DEFAULT_BGS = ["#34363c", "#59627f"];
 
+const MAPS_DIR = "maps";
+
 const state = {
+  // every version of the dungeon, newest first, and the one on screen
+  versions: [],
+  version: null,
   depths: [],
   activeDepthId: null,
   summaryScope: "depth",
@@ -59,6 +64,9 @@ const state = {
 };
 
 const els = {};
+
+// version -> its depths, fetched once
+const loadedVersions = new Map();
 
 let targetTimer;
 
@@ -83,7 +91,8 @@ function cache() {
     "workspace",
     "overview",
     "overviewStats",
-    "lootList"
+    "lootList",
+    "versionSelect"
   ].forEach((id) => {
     els[id] = document.getElementById(id);
   });
@@ -174,38 +183,121 @@ function collectLoot(depths) {
   );
 }
 
+async function fetchJson(path) {
+  const response = await fetch(path, { cache: "no-store" });
+  if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`);
+  return response.json();
+}
+
+async function fetchVersion(version) {
+  if (loadedVersions.has(version)) return loadedVersions.get(version);
+
+  const data = await fetchJson(`${MAPS_DIR}/${version}.json`);
+
+  if (
+    !data ||
+    Number(data.gridSize) !== GRID_SIZE ||
+    !Array.isArray(data.depths) ||
+    data.depths.length === 0
+  ) {
+    throw new Error(`${MAPS_DIR}/${version}.json is not a valid depths file`);
+  }
+
+  const depths = data.depths.map(normalizeDepth);
+  loadedVersions.set(version, depths);
+  return depths;
+}
+
+function useVersion(version, depths) {
+  state.version = version;
+  state.depths = depths;
+  state.loot = collectLoot(depths);
+  state.colors = new Map(state.loot.map((entry) => [entry.label, entry.color]));
+  state.openLoot.clear();
+}
+
+function findDepth(depths, requested) {
+  return depths.find(
+    (depth) => depth.id === requested || depth.name.toLowerCase() === requested.toLowerCase()
+  );
+}
+
+// a link shared before versions existed carries a depth id and no version:
+// open the version that holds that id rather than drop the reader on another dungeon
+async function versionHoldingDepth(depthId, skip) {
+  for (const version of state.versions.filter((item) => item !== skip)) {
+    try {
+      const depths = await fetchVersion(version);
+      if (depths.some((depth) => depth.id === depthId)) return version;
+    } catch (error) {
+      console.error(error);
+    }
+  }
+
+  return null;
+}
+
+// the wanted version first, then the others newest first: one missing file
+// must not take the whole site down with it
+async function firstLoadableVersion(wanted) {
+  for (const version of [wanted, ...state.versions.filter((item) => item !== wanted)]) {
+    try {
+      return { version, depths: await fetchVersion(version) };
+    } catch (error) {
+      console.error(error);
+    }
+  }
+
+  throw new Error("no version of the maps could be loaded");
+}
+
+function showLoadNotice(message) {
+  els.loadError.hidden = !message;
+  els.loadError.textContent = message || "";
+}
+
 async function loadDepths() {
   try {
-    const response = await fetch("depths.json", { cache: "no-store" });
+    const list = await fetchJson(`${MAPS_DIR}/versions.json`);
 
-    if (!response.ok) {
-      throw new Error(`depths.json: HTTP ${response.status}`);
+    if (!Array.isArray(list?.versions) || list.versions.length === 0) {
+      throw new Error(`${MAPS_DIR}/versions.json lists no version`);
     }
 
-    const data = await response.json();
-
-    if (
-      !data ||
-      Number(data.gridSize) !== GRID_SIZE ||
-      !Array.isArray(data.depths) ||
-      data.depths.length === 0
-    ) {
-      throw new Error("depths.json is not a valid depths file");
-    }
-
-    state.depths = data.depths.map(normalizeDepth);
-    state.loot = collectLoot(state.depths);
-    state.colors = new Map(state.loot.map((entry) => [entry.label, entry.color]));
+    state.versions = list.versions;
 
     const params = new URLSearchParams(window.location.search);
+    const requestedVersion = params.get("v");
     const requestedDepth = params.get("depth");
-    const requested = requestedDepth
-      ? state.depths.find(
-          (depth) =>
-            depth.id === requestedDepth ||
-            depth.name.toLowerCase() === requestedDepth.toLowerCase()
-        )
-      : null;
+
+    const wanted = state.versions.includes(requestedVersion) ? requestedVersion : state.versions[0];
+    let { version, depths } = await firstLoadableVersion(wanted);
+
+    if (requestedVersion && !state.versions.includes(requestedVersion)) {
+      showLoadNotice(`Version ${requestedVersion} is not on this site. Showing ${version}.`);
+    } else if (version !== wanted) {
+      showLoadNotice(`Version ${wanted} could not be loaded. Showing ${version}.`);
+    }
+
+    if (
+      !requestedVersion &&
+      requestedDepth &&
+      requestedDepth.toLowerCase() !== OVERVIEW_ID &&
+      !findDepth(depths, requestedDepth)
+    ) {
+      const holder = await versionHoldingDepth(requestedDepth, version);
+
+      if (holder) {
+        version = holder;
+        depths = await fetchVersion(holder);
+        // the reader is on the version the link was made for, nothing to warn about
+        showLoadNotice("");
+      }
+    }
+
+    useVersion(version, depths);
+
+    const requested = requestedDepth ? findDepth(state.depths, requestedDepth) : null;
 
     // no ?depth at all lands on the Overview, an unknown one still falls back to the first depth
     if (!requestedDepth) {
@@ -228,10 +320,36 @@ async function loadDepths() {
   } catch (error) {
     console.error(error);
     els.depthTitle.textContent = "Unable to load depths";
-    els.loadError.hidden = false;
-    els.loadError.textContent = "Could not load depths.json.";
+    showLoadNotice("Could not load the maps. Reload the page to try again.");
     renderGrid();
   }
+}
+
+// another version, same place: Depth 12 stays Depth 12 when the new version has one
+async function selectVersion(version) {
+  if (version === state.version || !state.versions.includes(version)) return;
+
+  const current = activeDepth();
+  let depths;
+
+  try {
+    depths = await fetchVersion(version);
+  } catch (error) {
+    console.error(error);
+    els.versionSelect.value = state.version;
+    showLoadNotice(`Could not load version ${version}. You are still on ${state.version}.`);
+    return;
+  }
+
+  // the reader picked another one while this one was loading: theirs wins
+  if (els.versionSelect.value !== version) return;
+
+  showLoadNotice("");
+  clearTarget();
+  useVersion(version, depths);
+
+  const same = current ? depths.find((depth) => depth.name === current.name) : null;
+  selectDepth(same ? same.id : OVERVIEW_ID);
 }
 
 function activeDepth() {
@@ -369,6 +487,8 @@ function selectDepth(depthId, targetCell = null) {
   state.activeDepthId = depthId;
 
   const url = new URL(window.location.href);
+  // the version goes in the link too, so it still opens this dungeon once a newer one is out
+  url.searchParams.set("v", state.version);
   url.searchParams.set("depth", depthId);
 
   if (state.target) {
@@ -430,6 +550,17 @@ function renderHeaderAndNav() {
   });
 
   els.depthSelect.value = state.activeDepthId;
+
+  els.versionSelect.innerHTML = "";
+
+  state.versions.forEach((version, index) => {
+    const option = document.createElement("option");
+    option.value = version;
+    option.textContent = index === 0 ? `${version} (latest)` : version;
+    els.versionSelect.appendChild(option);
+  });
+
+  els.versionSelect.value = state.version;
 
   const index = list.findIndex((item) => item.id === state.activeDepthId);
   els.prevDepthBtn.disabled = index <= 0;
@@ -695,6 +826,7 @@ function bind() {
   els.prevDepthBtn.addEventListener("click", () => navigate(-1));
   els.nextDepthBtn.addEventListener("click", () => navigate(1));
   els.depthSelect.addEventListener("change", () => selectDepth(els.depthSelect.value));
+  els.versionSelect.addEventListener("change", () => selectVersion(els.versionSelect.value));
   els.scopeDepthBtn.addEventListener("click", () => setSummaryScope("depth"));
   els.scopeAllBtn.addEventListener("click", () => setSummaryScope("all"));
 }

@@ -1,13 +1,15 @@
 "use strict";
 
-// dev server: serves the files and saves depths.json. localhost only.
+// dev server: serves the files and saves the maps, one file per version. localhost only.
 
 const http = require("node:http");
 const fs = require("node:fs/promises");
 const path = require("node:path");
+const { isVersionId, addVersion } = require("./lib/versions");
 
 const ROOT = __dirname;
-const DEPTHS_FILE = path.join(ROOT, "depths.json");
+const MAPS_DIR = path.join(ROOT, "maps");
+const VERSIONS_FILE = path.join(MAPS_DIR, "versions.json");
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.PORT || 4173);
 const GRID_SIZE = 9;
@@ -85,14 +87,31 @@ function validateDepthsFile(data) {
   };
 }
 
-// temp file + rename, otherwise a crash mid-write truncates depths.json
-async function writeDepths(data) {
-  const temp = `${DEPTHS_FILE}.tmp`;
+// temp file + rename, otherwise a crash mid-write truncates the file
+async function writeJson(file, data) {
+  const temp = `${file}.tmp`;
   await fs.writeFile(temp, `${JSON.stringify(data, null, 2)}\n`, "utf8");
-  await fs.rename(temp, DEPTHS_FILE);
+  await fs.rename(temp, file);
 }
 
-async function handleSaveDepths(request, response) {
+// a new version joins the list, newest first; a known one leaves the list as it is
+async function listVersion(version) {
+  const list = JSON.parse(await fs.readFile(VERSIONS_FILE, "utf8"));
+  const versions = addVersion(list.versions, version);
+
+  if (versions.length !== list.versions.length) {
+    await writeJson(VERSIONS_FILE, { ...list, versions });
+  }
+
+  return versions;
+}
+
+async function handleSaveDepths(version, request, response) {
+  if (!isVersionId(version)) {
+    sendJson(response, 400, { error: "a version is digits and dots, like 8.4.2" });
+    return;
+  }
+
   let depths;
 
   try {
@@ -102,20 +121,32 @@ async function handleSaveDepths(request, response) {
     return;
   }
 
+  let versions;
+
   try {
-    await writeDepths(depths);
+    await writeJson(path.join(MAPS_DIR, `${version}.json`), depths);
+    versions = await listVersion(version);
   } catch (error) {
     console.error("write failed:", error);
     sendJson(response, 500, { error: "write failed" });
     return;
   }
 
-  console.log(`saved ${depths.depths.length} depths`);
-  sendJson(response, 200, { ok: true, depths: depths.depths.length });
+  console.log(`saved ${version}: ${depths.depths.length} depths`);
+  sendJson(response, 200, { ok: true, depths: depths.depths.length, versions });
 }
 
 async function serveStatic(requestPath, response) {
-  const relative = requestPath === "/" ? "index.html" : decodeURIComponent(requestPath).slice(1);
+  let relative;
+
+  try {
+    relative = requestPath === "/" ? "index.html" : decodeURIComponent(requestPath).slice(1);
+  } catch {
+    // a malformed escape like %E0%A4%A would otherwise throw and stop the whole server
+    sendJson(response, 400, { error: "bad path" });
+    return;
+  }
+
   const file = path.join(ROOT, relative);
 
   if (!file.startsWith(ROOT + path.sep) && file !== ROOT) {
@@ -139,9 +170,12 @@ async function serveStatic(requestPath, response) {
 const server = http.createServer((request, response) => {
   const requestPath = new URL(request.url, `http://${HOST}:${PORT}`).pathname;
 
-  if (requestPath === "/api/depths") {
+  const save = requestPath.match(/^\/api\/maps\/([^/]+)$/);
+
+  if (save) {
     if (request.method === "PUT") {
-      handleSaveDepths(request, response);
+      // no decoding: a version is digits and dots, anything encoded is refused as it stands
+      handleSaveDepths(save[1], request, response);
       return;
     }
     sendJson(response, 405, { error: "use PUT" });

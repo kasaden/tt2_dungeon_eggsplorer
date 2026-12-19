@@ -17,10 +17,15 @@
       <span class="brand-mark" aria-hidden="true"></span>
       <div>
         <h1>Eggsplorer Depths Editor</h1>
-        <p>Local only, saves to depths.json</p>
+        <p>Local only, saves to maps/&lt;version&gt;.json</p>
       </div>
     </div>
     <div class="topbar-status">
+      <label class="version-picker">
+        <span>Version</span>
+        <select id="versionSelect"></select>
+      </label>
+      <button id="newVersionBtn" class="small-button" type="button" title="Start a new version as a copy of this one">+ Version</button>
       <span id="saveState" class="status-pill">Loading</span>
     </div>
   </header>

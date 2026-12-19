@@ -5,8 +5,18 @@ and what it drops along the way.
 
 **Site:** https://kasaden.github.io/tt2_dungeon_eggsplorer/
 
-The maps are rebuilt from the [community spreadsheet](https://docs.google.com/spreadsheets/d/1hbrPgt0tHw-fJSjUZ6PY56TLY6uEIxX-lImWFQnKDos/edit?gid=1900671761#gid=1900671761). Two pages share one data file:
+The maps are rebuilt from the [community spreadsheet](https://docs.google.com/spreadsheets/d/1hbrPgt0tHw-fJSjUZ6PY56TLY6uEIxX-lImWFQnKDos/edit?gid=1900671761#gid=1900671761). Two pages share the same data:
 `index.html` is the public read-only viewer, `edit.html` is the editor and only runs locally.
+
+## Versions
+
+The dungeon changes with game updates, so the site keeps one map per version, the way the
+spreadsheet keeps one tab per version. The **Version** menu at the top switches between them and
+opens on the latest. Switching keeps you on the same depth when the other version has it, and
+falls back to the Overview when it does not.
+
+Add `?v=8.1.2` to the URL to link a version. Links without it open the latest version, except an
+older link to a single depth, which still opens the version that depth belongs to.
 
 ## Reading a map
 
@@ -60,30 +70,58 @@ Add `?depth=overview` to link the page.
 
 ## Editing the maps
 
-The editor writes `depths.json` on disk as you paint, so it needs the local server
-(Node.js 18 or newer, nothing to install):
+The editor writes the map of the version on screen, `maps/<version>.json`, on disk as you paint,
+so it needs the local server (Node.js 18 or newer, nothing to install):
 
 ```bash
 node server.js
 ```
 
-Then open <http://127.0.0.1:4173/edit.html>. Pick an item in the palette, set a quantity if it
-takes one, then click or drag on the grid. The right button erases, drag included, so you do not
-have to reach for the Erase item to clear a few tiles. Saves happen on their own a moment after
-each change; the pill at the top right goes red if one fails. Commit and push `depths.json` to
-publish. Before opening a pull request, run `node scripts/check-depths.js`, it checks the file
-the same way the editor does on save.
+Then open <http://127.0.0.1:4173/edit.html>. Pick the version in the **Version** menu at the top,
+then an item in the palette, set a quantity if it takes one, then click or drag on the grid. The
+right button erases, drag included, so you do not have to reach for the Erase item to clear a few
+tiles. Saves happen on their own a moment after each change; the pill at the top right goes red
+if one fails. Commit and push the `maps/` folder to publish. Before opening a pull request, run
+`node scripts/check-depths.js`, it checks every version the same way the editor does on save.
+
+**+ Version** starts a new version as a copy of the one on screen: a new game update usually
+moves only part of the dungeon. Give it its number, like `8.5.1`; it joins the menu at once.
 
 Two things to know:
 
 - Do not open `edit.html` by double-clicking it. A `file://` page has no server behind it and
   nothing will be saved. Always go through `http://127.0.0.1:4173`.
-- If `depths.json` changed outside the editor, a `git checkout` for instance, reload the page
+- If a file in `maps/` changed outside the editor, a `git checkout` for instance, reload the page
   before painting. The open tab still holds the old state and would write it back over the file.
 
 `server.js` listens on `127.0.0.1` only and exists for editing. Set `PORT` to use another port.
 
-## The depths.json format
+## Importing a version from the spreadsheet
+
+A tab of the community spreadsheet becomes a version in one command. In Google Sheets, open the
+tab, then File, Download, Comma-separated values, and run:
+
+```bash
+node scripts/import-csv.js "TT2 Dungeon Eggsplorer Event map - 8.4.2 Map.csv" 8.4.2
+```
+
+It writes `maps/8.4.2.json` and adds 8.4.2 to the menu. It reads the shorthands of the sheet's
+Legends tab (`5 FS`, `10 dias`, `X`, `Equip`, `Sun Key`…) and stops on any it does not know,
+naming the depth and the tile, rather than guess. It will not overwrite a version that exists.
+Tiles the sheet does not name stay empty: the 8.4.2 tab marks no Start, so 8.4.2 has none.
+
+`maps/8.4.2.json` is that import, untouched. `maps/8.1.2.json` is the import of the ARCHIVE 8.1.2
+tab with three tiles turned into Event Bundles by hand (Depth 1 C4, Depth 2 A4, Depth 3 E3).
+
+## The map format
+
+`maps/versions.json` lists the versions, newest first; the first one is where the site opens.
+
+```json
+{ "versions": ["8.4.2", "8.1.2"] }
+```
+
+Each version is a file of its own, `maps/<version>.json`:
 
 ```json
 {
@@ -120,10 +158,13 @@ never reaches the totals. Editing the file by hand is fine as long as those shap
 | --- | --- |
 | `index.html` `index.js` | Public viewer |
 | `edit.html` `edit.js` | Editor, local only |
-| `server.js` | Static files plus `PUT /api/depths`, which writes `depths.json` |
+| `server.js` | Static files plus `PUT /api/maps/<version>`, which writes `maps/<version>.json` and lists a new version |
 | `style.css` | Shared by both pages |
-| `depths.json` | The maps |
-| `scripts/check-depths.js` | Checks the shape of `depths.json`, also run by the CI |
+| `maps/` | The maps, one file per version, and `versions.json` |
+| `lib/versions.js` | What a version number is, and their order |
+| `scripts/check-depths.js` | Checks `maps/`, also run by the CI |
+| `scripts/import-csv.js` | Turns a spreadsheet tab, as CSV, into a version |
+| `tests/` | `node --test`, also run by the CI |
 | `og-image.png` | Link preview image |
 
 Three places to know:
@@ -132,8 +173,8 @@ Three places to know:
   `short` is what lands on the cell, so a long name can still get a short label. An item without
   `quantity: false` gets a number field. `icon` puts an emoji next to that number, `other` makes
   a free text field, `special` a field whose value is placed before `suffix`.
-- **The grid size** is `GRID_SIZE`, declared in `edit.js`, `index.js` **and** `server.js`.
-  All three have to agree.
+- **The grid size** is `GRID_SIZE`, declared in `edit.js`, `index.js`, `server.js` **and** both scripts.
+  All of them have to agree.
 - **What is excluded from the totals** is `NOT_LOOT` in `index.js`, matched on the end of a
   label. `ICON_NAMES` next to it gives a name to cells that carry only an icon.
 - **Reading a cell** happens in one place, `tileParts` in `index.js`, which turns the text into
@@ -150,7 +191,7 @@ Three places to know:
 ## Publishing
 
 The site is plain static files. In the repository settings, Pages, serve from the `main` branch
-at the root. Pushing `depths.json` updates the maps.
+at the root. Pushing the `maps/` folder updates the maps.
 
 `index.html` holds two absolute URLs, `og:url` and `og:image`, used by Discord and the like to
 build a link preview. Fix both if the address ever changes; a relative path will not do.
@@ -164,7 +205,7 @@ code changes (plain files, no dependency, one place that reads a cell).
 
 ## License
 
-The code is MIT, see `LICENSE`. The maps in `depths.json` are not covered by it: they come from
+The code is MIT, see `LICENSE`. The maps in `maps/` are not covered by it: they come from
 the community spreadsheet linked above and belong to the people credited below.
 
 ## Credits
